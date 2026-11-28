@@ -15,6 +15,7 @@ const projectRoot = path.resolve(__dirname, '../..');
 import type { Request, Response } from 'express';
 import type { Server as HttpServer } from 'http';
 
+const APP_ID = 'dev.expo.updatese2e';
 const supportedPlatforms = new Set(['android', 'ios']);
 const supportedConfigurations = new Set(['debug', 'release']);
 const supportedManifestRequests = new Set([
@@ -435,7 +436,6 @@ app.get('/uninstall-client', async (req: Request, res: Response) => {
   }
   try {
     await uninstallClient(req.query.platform as string);
-    await setTimeout(2000);
     res.status(200).send('OK');
   } catch (e) {
     console.error('Error uninstalling client:', e);
@@ -457,13 +457,96 @@ app.get('/install-client', async (req: Request, res: Response) => {
   }
   try {
     await installClient(req.query.platform as string, req.query.configuration as string);
-    await setTimeout(5000);
     res.status(200).send('OK');
   } catch (e) {
     console.error('Error installing client:', e);
     res.status(500).send(`Error installing client: ${e}`);
   }
 });
+
+app.get('/reset-client', async (req: Request, res: Response) => {
+  const platform = req.query.platform as string;
+  const configuration = req.query.configuration as string;
+  if (!supportedPlatforms.has(platform)) {
+    res.status(400).send(`Missing or unknown platform: ${platform}`);
+    return;
+  }
+  if (!supportedConfigurations.has(configuration)) {
+    res.status(400).send(`Missing or unknown configuration: ${configuration}`);
+    return;
+  }
+  try {
+    await resetClient(platform, configuration);
+    res.status(200).send('OK');
+  } catch (e) {
+    console.error('Error resetting client:', e);
+    res.status(500).send(`Error resetting client: ${e}`);
+  }
+});
+
+function clearDirectoryContents(dirPath: string) {
+  if (!fs.existsSync(dirPath)) {
+    return;
+  }
+  for (const entry of fs.readdirSync(dirPath)) {
+    fs.rmSync(path.join(dirPath, entry), { recursive: true, force: true });
+  }
+}
+
+async function resetClient(platform: string, configuration: string) {
+  if (platform === 'android') {
+    try {
+      const result = await spawnAsync('adb', ['shell', 'pm', 'clear', APP_ID], {
+        cwd: projectRoot,
+      });
+      if (!result.stdout.includes('Success')) {
+        throw new Error(`pm clear did not succeed: ${result.stdout.trim()}`);
+      }
+      return;
+    } catch {
+      await installClient(platform, configuration);
+      return;
+    }
+  }
+
+  try {
+    await spawnAsync('xcrun', ['simctl', 'terminate', 'booted', APP_ID], { cwd: projectRoot });
+  } catch {
+    // App may not be running.
+  }
+
+  let dataContainer: string;
+  try {
+    const result = await spawnAsync(
+      'xcrun',
+      ['simctl', 'get_app_container', 'booted', APP_ID, 'data'],
+      { cwd: projectRoot }
+    );
+    dataContainer = result.stdout.trim();
+  } catch {
+    await installClient(platform, configuration);
+    return;
+  }
+
+  // Clear via defaults so cfprefsd drops cached UserDefaults (e.g. UpdatesConfigOverride).
+  try {
+    await spawnAsync('xcrun', ['simctl', 'spawn', 'booted', 'defaults', 'delete', APP_ID], {
+      cwd: projectRoot,
+    });
+  } catch {
+    // Domain does not exist when no defaults were written.
+  }
+
+  for (const subdir of [
+    'Documents',
+    path.join('Library', 'Application Support'),
+    path.join('Library', 'Caches'),
+    path.join('Library', 'Preferences'),
+    'tmp',
+  ]) {
+    clearDirectoryContents(path.join(dataContainer, subdir));
+  }
+}
 
 async function uninstallClient(platform: string) {
   console.log(`pnpm maestro:${platform}:uninstall`);
@@ -762,8 +845,7 @@ async function serveTestUpdate1(platform: string): Promise<string> {
 
 async function serveTestUpdateInvalidHash(platform: string): Promise<string> {
   const bundleFilename = 'bundle-invalid-hash.js';
-  const newNotifyString = 'test-update-invalid-hash';
-  await Update.copyBundleToStaticFolder(projectRoot, bundleFilename, newNotifyString, platform);
+  await Update.copyBundleToStaticFolder(projectRoot, bundleFilename, 'test-update-1', platform);
   const hash = 'invalid-hash';
   const manifest = Update.getUpdateManifestForBundleFilename(
     new Date(),
@@ -905,7 +987,7 @@ async function serveTestUpdateWithOlderCommitTime(platform: string): Promise<str
   const hash = await Update.copyBundleToStaticFolder(
     projectRoot,
     bundleFilename,
-    'test-update-older',
+    'test-update-1',
     platform
   );
   const manifest = Update.getUpdateManifestForBundleFilename(
